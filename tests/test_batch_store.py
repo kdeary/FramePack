@@ -122,5 +122,113 @@ class BatchStoreTest(unittest.TestCase):
         self.assertIn('0 video(s) done', resumable[0][0])
 
 
+    def _control_batch(self, n=3, with_end=True):
+        start = write_file(os.path.join(self.inputs, 'a.png'))
+        ends = [write_file(os.path.join(self.inputs, 'a_end.png'))] if with_end else []
+        return create_batch(self.outputs, [start], ends, batch_id='c', control_frames=n)
+
+    def _make_all_controls(self, batch, name='a'):
+        for k in range(1, batch.control_frames):
+            batch.record_control(name, k, write_file(batch.control_path(name, k)), seed=5, prompt='p')
+
+    def test_keyframes_in_order_and_pending_controls(self):
+        batch = self._control_batch(3)
+        self.assertEqual(batch.control_frames, 3)
+        self.assertEqual(batch.pending_controls(), [('a', 1), ('a', 2)])
+        self.assertEqual(batch.keyframe_paths('a'), [batch.start_path('a'), None, None, batch.end_path('a')])
+
+        self._make_all_controls(batch)
+        reloaded = Batch(batch.root)
+        self.assertEqual(reloaded.pending_controls(), [])
+        self.assertEqual(reloaded.keyframe_paths('a'), [batch.start_path('a'), batch.control_path('a', 1),
+                                                        batch.control_path('a', 2), batch.end_path('a')])
+        self.assertEqual(reloaded.resume_part('a'), 3)
+
+    def test_items_without_end_frame_get_no_controls(self):
+        batch = self._control_batch(3, with_end=False)
+        self.assertEqual(batch.pending_controls(), [])
+
+    def _finish_segments(self, batch, name='a'):
+        # Part 0 finishes the video, so only the later parts leave checkpoints.
+        for index in range(1, batch.control_frames):
+            write_file(batch.part_checkpoint_path(name, index))
+            batch.record_segment(name, index, 'done', end_gap=1.0)
+        write_file(batch.video_path(name))
+        batch.record_video(name, 'done')
+
+    def test_new_control_frame_redoes_only_the_parts_before_it(self):
+        batch = self._control_batch(4)
+        self._make_all_controls(batch)
+        self._finish_segments(batch)
+        self.assertEqual(batch.pending_videos(), [])
+        self.assertEqual(batch.resume_part('a'), 1)
+
+        # In-between 2 starts part 2; parts 0-2 are redone and part 3 (the last) is kept.
+        batch.record_control('a', 2, write_file(batch.control_path('a', 2), b'new'), seed=6)
+        self.assertEqual(batch.resume_part('a'), 3)
+        self.assertFalse(os.path.exists(batch.part_checkpoint_path('a', 2)))
+        self.assertTrue(os.path.exists(batch.part_checkpoint_path('a', 3)))
+        self.assertEqual(batch.pending_videos(), ['a'])
+        self.assertEqual(batch.pending_controls(), [])
+
+    def test_resume_part_needs_every_later_part(self):
+        batch = self._control_batch(4)
+        write_file(batch.part_checkpoint_path('a', 2))
+        batch.record_segment('a', 2, 'done')
+        self.assertEqual(batch.resume_part('a'), 4)  # part 3 is missing, so part 2's checkpoint is useless
+        write_file(batch.part_checkpoint_path('a', 3))
+        batch.record_segment('a', 3, 'done')
+        self.assertEqual(batch.resume_part('a'), 2)
+
+    def test_new_end_frame_makes_every_control_and_part_stale(self):
+        batch = self._control_batch(3)
+        self._make_all_controls(batch)
+        self._finish_segments(batch)
+
+        batch.record_end('a', write_file(batch.generated_end_path('a')), 'generated', seed=2)
+        self.assertEqual(batch.pending_controls(), [('a', 1), ('a', 2)])
+        self.assertEqual(batch.resume_part('a'), 3)
+        self.assertFalse(os.path.exists(batch.part_checkpoint_path('a', 1)))
+        self.assertEqual(batch.pending_videos(), ['a'])
+        # A stale in-between is not used as a keyframe.
+        self.assertEqual(batch.keyframe_paths('a')[1:3], [None, None])
+
+    def test_old_manifest_without_controls_still_loads(self):
+        start = write_file(os.path.join(self.inputs, 'a.png'))
+        batch = create_batch(self.outputs, [start], batch_id='old')
+        del batch.manifest['control_frames']
+        for item in batch.manifest['items'].values():
+            del item['controls'], item['segments']
+        batch.save()
+        reloaded = Batch(batch.root)
+        self.assertEqual(reloaded.control_frames, 1)
+        self.assertEqual(reloaded.keyframe_paths('a'), [reloaded.start_path('a'), None])
+        self.assertEqual(reloaded.pending_controls(), [])
+
+
+class ControlPromptTest(unittest.TestCase):
+    def test_split_sections(self):
+        self.assertEqual(batch_store.split_sections(13, 3), [4, 4, 5])
+        self.assertEqual(batch_store.split_sections(14, 3), [4, 5, 5])
+        self.assertEqual(batch_store.split_sections(3, 3), [1, 1, 1])
+        self.assertEqual(batch_store.split_sections(7, 1), [7])
+        with self.assertRaises(ValueError):
+            batch_store.split_sections(2, 3)
+
+    def test_position_words(self):
+        self.assertEqual(batch_store.position_words(1, 2), 'halfway')
+        self.assertEqual(batch_store.position_words(2, 4), 'halfway')
+        self.assertEqual(batch_store.position_words(1, 3), 'one third of the way')
+        self.assertEqual(batch_store.position_words(2, 3), 'two thirds of the way')
+        self.assertEqual(batch_store.position_words(3, 4), 'three quarters of the way')
+        self.assertEqual(batch_store.position_words(1, 10), '10% of the way')
+
+    def test_control_prompt_fills_placeholders(self):
+        text = batch_store.control_prompt('{prompt} | {position} | {percent} | {k}/{n} | {other}', 'make it night.', 1, 3)
+        self.assertEqual(text, 'make it night | one third of the way | 33 | 1/3 | {other}')
+        self.assertIn('the scene changes', batch_store.control_prompt('{prompt}', '', 1, 2))
+        self.assertIn('Picture 2', batch_store.control_prompt('', 'p', 1, 2))  # empty template -> default
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -8,6 +8,7 @@ Workflows are ComfyUI "API format" JSON files. The nodes this module fills in ar
 title (`_meta.title`), not their numeric id, so any workflow tagged like this drops in unchanged:
 
     IN_IMAGE    LoadImage node              -> inputs.image
+    IN_IMAGE2   optional second LoadImage   -> inputs.image (IN_IMAGE3 likewise)
     IN_PROMPT   the positive text encoder   -> inputs.prompt
     IN_SEED     KSampler or RandomNoise     -> inputs.seed / inputs.noise_seed
     OUT_IMAGE   SaveImage node whose output is returned
@@ -27,6 +28,7 @@ import urllib.request
 import uuid
 
 TAG_IMAGE = 'IN_IMAGE'
+IMAGE_TAGS = (TAG_IMAGE, 'IN_IMAGE2', 'IN_IMAGE3')
 TAG_PROMPT = 'IN_PROMPT'
 TAG_SEED = 'IN_SEED'
 TAG_OUTPUT = 'OUT_IMAGE'
@@ -55,10 +57,25 @@ def find_node(workflow, title):
     return matches[0]
 
 
-def apply_inputs(workflow, image_name, prompt, seed):
-    """Returns a copy of the workflow with the image, prompt and seed filled in."""
+def has_node(workflow, title):
+    return any(isinstance(node, dict) and node.get('_meta', {}).get('title') == title for node in workflow.values())
+
+
+def apply_inputs(workflow, images, prompt, seed):
+    """Returns a copy of the workflow with the image(s), prompt and seed filled in.
+
+    `images` is one uploaded image name or a list of them, filling IN_IMAGE, IN_IMAGE2, ... in order.
+    """
+    images = [images] if isinstance(images, str) else list(images)
+    if not images:
+        raise ComfyError('No input image given.')
+    if len(images) > len(IMAGE_TAGS):
+        raise ComfyError(f'At most {len(IMAGE_TAGS)} input images are supported, got {len(images)}.')
     wf = copy.deepcopy(workflow)
-    wf[find_node(wf, TAG_IMAGE)]['inputs']['image'] = image_name
+    for tag, image_name in zip(IMAGE_TAGS, images):
+        if tag != TAG_IMAGE and not has_node(wf, tag):
+            raise ComfyError(f'Got {len(images)} images but the workflow has no node titled "{tag}".')
+        wf[find_node(wf, tag)]['inputs']['image'] = image_name
     wf[find_node(wf, TAG_PROMPT)]['inputs']['prompt'] = prompt
 
     seed_inputs = wf[find_node(wf, TAG_SEED)]['inputs']
@@ -213,9 +230,12 @@ class ComfyServer:
         query = urllib.parse.urlencode({key: images[0].get(key, '') for key in ('filename', 'subfolder', 'type')})
         return self._get(f'/view?{query}')
 
-    def edit_image(self, image_path, prompt, seed, workflow, should_stop=None):
-        """Runs one image through the edit workflow and returns the result as encoded image bytes."""
-        image_name = self.upload_image(image_path)
-        prepared = apply_inputs(workflow, image_name, prompt, seed)
+    def edit_image(self, image_paths, prompt, seed, workflow, should_stop=None):
+        """Runs one image (or a list of reference images) through the edit workflow.
+
+        Returns the result as encoded image bytes.
+        """
+        paths = [image_paths] if isinstance(image_paths, str) else list(image_paths)
+        prepared = apply_inputs(workflow, [self.upload_image(path) for path in paths], prompt, seed)
         entry = self.wait(self.queue(prepared), should_stop=should_stop)
         return self.fetch_output(entry, prepared)

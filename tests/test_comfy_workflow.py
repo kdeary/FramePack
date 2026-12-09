@@ -46,5 +46,26 @@ class ComfyWorkflowTest(unittest.TestCase):
             find_node(wf, 'IN_IMAGE')
 
 
+    def test_inbetween_workflow_takes_two_images(self):
+        wf = load_workflow(os.path.join(WORKFLOW_DIR, 'qwen_edit_2511_inbetween.api.json'))
+        for node_id, node in wf.items():
+            for value in node['inputs'].values():
+                if isinstance(value, list):
+                    self.assertIn(value[0], wf, f'node {node_id} links to missing node {value[0]}')
+        filled = apply_inputs(wf, ['start.png', 'end.png'], 'p', 1)
+        self.assertEqual(filled[find_node(filled, 'IN_IMAGE')]['inputs']['image'], 'start.png')
+        self.assertEqual(filled[find_node(filled, 'IN_IMAGE2')]['inputs']['image'], 'end.png')
+        # Picture 2 reaches both text encoders.
+        encoders = [n for n in wf.values() if n['class_type'] == 'TextEncodeQwenImageEditPlus']
+        self.assertEqual(len(encoders), 2)
+        self.assertTrue(all('image2' in n['inputs'] for n in encoders))
+
+    def test_more_images_than_the_workflow_takes_is_an_error(self):
+        with self.assertRaisesRegex(ComfyError, 'IN_IMAGE2'):
+            apply_inputs(self.workflow, ['a.png', 'b.png'], 'p', 1)
+        with self.assertRaisesRegex(ComfyError, 'At most'):
+            apply_inputs(self.workflow, ['a', 'b', 'c', 'd'], 'p', 1)
+
+
 if __name__ == '__main__':
     unittest.main()

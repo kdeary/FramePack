@@ -4,12 +4,118 @@
 
 # FramePack
 
-> **This fork: start frame → AI end frame → video pipeline.** Open [`colab/pipeline.ipynb`](https://colab.research.google.com/github/kdeary/FramePack/blob/pipeline/colab/pipeline.ipynb) in Colab and run its single cell. In the app, upload start frames (several images or a ZIP) and write one **end-frame prompt**. [Qwen-Image-Edit-2511](https://huggingface.co/Qwen/Qwen-Image-Edit-2511) (4-step Lightning, run headless in ComfyUI) turns every start frame into its end frame. You can review and re-roll them, then FramePack makes one video per pair. Each batch is saved to Drive with a `manifest.json` and can be resumed after a disconnect.
->
-> - `pipeline/batch_store.py`: batch folders, start/end pairing by file name, resume.
-> - `pipeline/comfy_runner.py`: ComfyUI subprocess + HTTP API. Swap the edit model by pointing `--edit_workflow` at another API-format workflow whose nodes are titled `IN_IMAGE`, `IN_PROMPT`, `IN_SEED` and `OUT_IMAGE`.
-> - `colab/setup.sh`: creates two uv venvs and downloads every model in parallel.
-> - Tests: `python -m unittest discover tests` (no GPU needed).
+## This fork: batch pipeline (start frame → AI end frame → video)
+
+You upload many start frames and write **one prompt**. Every start frame gets a matching end frame from an image-edit model, and FramePack then makes a video from each start → end pair. Optional **control frames** add in-between keyframes to steer long clips. It runs on Google Colab, so no local GPU is needed.
+
+```
+start frames ──► Qwen-Image-Edit-2511 ──► end frames (+ control frames) ──► [review] ──► FramePack ──► videos on Drive
+                 (ComfyUI, 4 steps)                                                    (one pass per video)
+```
+
+### Quick start (Colab)
+
+1. Open [`colab/pipeline.ipynb`](https://colab.research.google.com/github/kdeary/FramePack/blob/pipeline/colab/pipeline.ipynb). Pick an A100 or L4 GPU runtime, and use a **fresh** runtime if an older FramePack cell ran in it.
+2. Fill in the form and run the single cell:
+
+   | Field | What it does |
+   |---|---|
+   | `Drive_folder` | Results go to `My Drive/<Drive_folder>/<batch>/`. |
+   | `Prefetch_F1` | Also downloads the FramePack-F1 weights, if you want to compare models. |
+   | `High_VRAM` | Keeps every model on the GPU when it has more than 60 GB free (A100 80GB). |
+   | `NGROK` | ngrok auth token, for when the Gradio share link misbehaves. The `NGROK` notebook secret also works. |
+   | `Branch` | The branch of this repo to run. |
+
+   The first run takes a few minutes. Two Python environments install while about 75 GB of models download in parallel (`colab/setup.sh`). If you re-run the cell in the same runtime, it skips setup.
+3. Open the Gradio link the cell prints.
+
+### Using the app
+
+1. **Start Images:** several images or a ZIP. Each one becomes one video.
+2. **End-frame prompt:** what the last frame should look like, e.g. *"Same scene and person, now standing at the window, smiling."* One prompt is applied to every image.
+3. **Control frames:** see below. Leave it at 1 for a plain start → end video.
+4. **Motion prompt:** optional. If empty, the video reuses the end-frame prompt.
+5. Press **Run**. With **Pause to review** on, the run stops after the frames are made. Tick any frame you don't like, press **Re-roll selected** (it uses a new seed and the current prompts), then press **Approve → make videos**.
+
+**Bringing your own end frames:** upload them under *Your own end frames*. They're paired with start images by the closest file name, so `shot3_start.png` → `shot3_end.png`; words like *start*, *end*, *first* and *last* and zero padding are ignored. Uploaded end frames take priority over generated ones.
+
+### Control frames: steering long clips
+
+With one end frame, FramePack has to invent everything in between, so the middle of a 20–30s clip can drift. **Control frames = N** gives each video N keyframes instead of one:
+
+| N | Keyframes the video passes through |
+|---|---|
+| 1 | end |
+| 2 | ½, end |
+| 3 | ⅓, ⅔, end |
+| 4 | ¼, ½, ¾, end |
+
+**How the in-between frames are made:** the end frame is made first. Each in-between is then made by the same edit model, using the **start and end frames together** as references (Picture 1 and Picture 2). The prompt comes from the **In-between prompt** template under *Advanced Settings*. That template is your end-frame prompt plus "show the frame one third of the way through…".
+
+| Placeholder | Becomes |
+|---|---|
+| `{prompt}` | the end-frame prompt |
+| `{position}` | e.g. `one third of the way`, `halfway` |
+| `{percent}` | e.g. `33` |
+| `{k}`, `{n}` | which frame, e.g. `1` and `3` |
+
+**How the video is made:** it is still sampled in **one** FramePack pass, last part first. The model's context is carried across each control frame; only the frame each part starts from changes. Every part is therefore generated to flow into the actual motion of the part after it, so there's no ease-out / ease-in at control frames and no joins. Generation takes about the same time as one ordinary video.
+
+**Re-rolling:** each frame can be re-rolled on its own. Because each part depends on the parts after it:
+- a new in-between redoes only the parts **before** it, so early frames are cheap to re-roll;
+- a new end frame redoes that item's in-betweens and the whole video.
+
+**Quality check:** after each video, the log shows a *gap* score for each control frame. It's the mean pixel difference (0–255) between the model's own frame next to the keyframe and the keyframe itself. Lower means a smoother arrival.
+
+**Limits:**
+- Every part needs at least one FramePack section (36 frames). If N is too large for the length, it's lowered automatically and the log says so.
+- Each control frame takes up one latent, which is 4 frames. If you see a brief pause at control frames, that's the cause.
+
+### Outputs and resuming
+
+Each run gets a folder on Drive:
+
+```
+<Drive_folder>/<batch_id>/
+    manifest.json        prompts, settings, seeds and status of every item
+    start/  end/         start frames and their end frames
+    controls/            in-between control frames: <name>_<k>.png
+    review/              start | … | end strips shown in the review gallery
+    videos/<name>.mp4    finished videos
+    videos/<name>/after_part_<k>.pt   checkpoints of control-frame videos (~10 MB each)
+```
+
+`manifest.json` is rewritten after every item. If Colab disconnects, re-run the cell, open **Resume a batch**, load the batch and press **Approve → make videos**:
+- finished videos are skipped;
+- a control-frame video picks up from its last checkpoint;
+- missing in-betweens are made first.
+
+### Advanced settings worth knowing
+
+- **Video model:** *FramePack (end-frame trained)* is the default and is trained for start + end frame generation. *FramePack-F1* needs `Prefetch_F1`.
+- **Blend end-frame image embedding:** within each part, the image conditioning slides from the part's end keyframe to its start keyframe.
+- **End-frame Seed:** the same seed is used for every image, which keeps the look consistent. Each re-roll adds 1.
+- **Total Video Length, Resolution, FPS, Steps:** these apply to every video in the batch.
+
+### Code map
+
+| Path | What it does |
+|---|---|
+| `demo_gradio_f1.py` | Gradio app, the stages (end frames → control frames → videos), and the FramePack sampling loop (`generate_video_keyframes`). |
+| `pipeline/batch_store.py` | Batch folders and manifest, start/end pairing, control-frame and part state, resume. Stdlib only. |
+| `pipeline/comfy_runner.py` | Runs ComfyUI as a subprocess and talks to its HTTP API. Stdlib only. |
+| `pipeline/workflows/*.api.json` | ComfyUI workflows: `qwen_edit_2511` (start → end) and `qwen_edit_2511_inbetween` (start + end → in-between). |
+| `colab/pipeline.ipynb`, `colab/setup.sh` | Colab launcher and setup: two uv venvs, because FramePack and ComfyUI need different library versions. |
+| `tests/` | `python -m unittest discover tests`. No GPU, torch or ComfyUI needed. |
+
+**Swapping the edit model:** point `--edit_workflow` and `--inbetween_workflow` at other ComfyUI API-format workflows. The app finds the nodes it fills in by their titles:
+- `IN_IMAGE`: the start frame (LoadImage);
+- `IN_IMAGE2`: the end frame (LoadImage), in-between workflow only;
+- `IN_PROMPT`: the positive prompt;
+- `IN_SEED`: KSampler `seed` or RandomNoise `noise_seed`;
+- `OUT_IMAGE`: SaveImage.
+
+---
 
 Official implementation and desktop software for ["Frame Context Packing and Drift Prevention in Next-Frame-Prediction Video Diffusion Models"](https://lllyasviel.github.io/frame_pack_gitpage/).
 

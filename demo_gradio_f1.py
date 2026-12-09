@@ -54,6 +54,8 @@ parser.add_argument("--comfy_python", type=str, default=os.environ.get('COMFY_PY
 parser.add_argument("--comfy_port", type=int, default=8188)
 parser.add_argument("--edit_workflow", type=str, default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pipeline', 'workflows', 'qwen_edit_2511.api.json'),
                     help='ComfyUI API-format workflow that turns a start frame into an end frame.')
+parser.add_argument("--inbetween_workflow", type=str, default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pipeline', 'workflows', 'qwen_edit_2511_inbetween.api.json'),
+                    help='ComfyUI workflow that makes an in-between control frame from the start (IN_IMAGE) and end (IN_IMAGE2) frames.')
 args = parser.parse_args()
 
 free_mem_gb = get_cuda_free_memory_gb(gpu)
@@ -308,75 +310,136 @@ def fit_to_size(image, size):
     return resized.crop((left, top, left + target_w, top + target_h))
 
 
-def make_review_thumbnail(start_path, end_path, out_path, height=360):
+def make_review_thumbnail(paths, out_path, height=360):
+    """A strip of the given frames side by side: start | in-betweens | end."""
     images = []
-    for path in (start_path, end_path):
+    for path in paths:
         with Image.open(path) as img:
             img = img.convert('RGB')
             images.append(img.resize((max(1, round(img.width * height / img.height)), height), Image.LANCZOS))
     gap = 8
-    canvas = Image.new('RGB', (images[0].width + images[1].width + gap, height), (255, 255, 255))
-    canvas.paste(images[0], (0, 0))
-    canvas.paste(images[1], (images[0].width + gap, 0))
+    canvas = Image.new('RGB', (sum(img.width for img in images) + gap * (len(images) - 1), height), (255, 255, 255))
+    x = 0
+    for img in images:
+        canvas.paste(img, (x, 0))
+        x += img.width + gap
     canvas.save(out_path, quality=90)
 
 
+def reroll_choices(batch):
+    """(label, value) pairs for the re-roll boxes: one per item, or one per control frame."""
+    n = batch.control_frames
+    if n == 1:
+        return [(name, name) for name in batch.names]
+    choices = []
+    for name in batch.names:
+        choices.append((f'{name} · end', f'{name}|end'))
+        choices.extend((f'{name} · {k}/{n}', f'{name}|{k}') for k in range(1, n))
+    return choices
+
+
 def review_payload(batch):
-    """Gallery items (start|end thumbnails) and the names that can be re-rolled."""
+    """Gallery strips (start | in-betweens | end), the re-roll choices and the gallery column count."""
+    n = batch.control_frames
     gallery = []
     for name in batch.names:
-        end_path = batch.end_path(name)
-        if end_path is None:
+        if batch.end_path(name) is None:
             continue
+        frames = [path for path in batch.keyframe_paths(name) if path is not None]
         thumb = batch.review_path(name)
-        if not os.path.exists(thumb):
-            make_review_thumbnail(batch.start_path(name), end_path, thumb)
+        # Rebuilt whenever any of its frames is newer, e.g. after a re-roll.
+        if not os.path.exists(thumb) or os.path.getmtime(thumb) < max(os.path.getmtime(path) for path in frames):
+            make_review_thumbnail(frames, thumb)
+
         item = batch.item(name)
-        detail = f'seed {item["end_seed"]}' if item.get('end_source') == 'generated' else 'uploaded'
-        gallery.append((thumb, f'{name} · {detail}'))
-    return batch.root, gallery, batch.names
+        details = [f'end seed {item["end_seed"]}' if item.get('end_source') == 'generated' else 'end uploaded']
+        for k in range(1, n):
+            entry = batch.control_entry(name, k)
+            details.append(f'{k}/{n} seed {entry["seed"]}' if batch.control_ready(name, k) else f'{k}/{n} missing')
+        gallery.append((thumb, f'{name} · ' + ' · '.join(details)))
+    return batch.root, gallery, reroll_choices(batch), 2 if n == 1 else 1
 
 
 def push_review(batch):
     stream.output_queue.push(('review', review_payload(batch)))
 
 
-def stage_end_frames(batch, names, prompt, seeds):
-    """Generates an end frame for each name with ComfyUI. Returns False if the user stopped it."""
+def run_edits(batch, jobs, what):
+    """Runs edit jobs through ComfyUI. Returns False if the user stopped it.
+
+    Each job is a dict with: name, label, images (reference paths, start frame first), prompt,
+    seed, workflow (path), out_path and record (called with the seconds taken once out_path is saved).
+    """
     release_video_models()
-    total = len(names)
-    stream.output_queue.push(('progress', (None, '', make_progress_bar_html(0, 'Starting ComfyUI (the first end frame also loads the edit model) ...'))))
+    total = len(jobs)
+    stream.output_queue.push(('progress', (None, '', make_progress_bar_html(0, 'Starting ComfyUI (the first frame also loads the edit model) ...'))))
     server = get_comfy()
-    workflow = load_workflow(args.edit_workflow)
+    workflows = {}
     stage_start = time.time()
 
-    for index, name in enumerate(names):
+    for index, job in enumerate(jobs):
         if stop_requested():
-            log(f'Stopped making end frames at {index + 1}/{total}.')
+            log(f'Stopped making {what} at {index + 1}/{total}.')
             return False
-        desc = f'**End frame {index + 1}/{total}** — {name}'
+        desc = f'**{what.capitalize()} {index + 1}/{total}** — {job["label"]}'
         stream.output_queue.push(('progress', (None, desc, make_progress_bar_html(int(100 * index / total), 'Editing ...'))))
         started = time.time()
         try:
-            data = server.edit_image(batch.start_path(name), prompt, seeds[name], workflow, should_stop=stop_requested)
-            with Image.open(batch.start_path(name)) as start:
+            if job['workflow'] not in workflows:
+                workflows[job['workflow']] = load_workflow(job['workflow'])
+            data = server.edit_image(job['images'], job['prompt'], job['seed'], workflows[job['workflow']], should_stop=stop_requested)
+            with Image.open(batch.start_path(job['name'])) as start:
                 start_size = start.size
             with Image.open(io.BytesIO(data)) as edited:
-                end = fit_to_size(edited.convert('RGB'), start_size)
-            end_path = batch.generated_end_path(name)
-            end.save(end_path)
-            batch.record_end(name, end_path, 'generated', seed=seeds[name], prompt=prompt, seconds=time.time() - started)
-            make_review_thumbnail(batch.start_path(name), end_path, batch.review_path(name))
-            log(f'End frame {index + 1}/{total} — {name} ({time.time() - started:.1f}s)')
+                frame = fit_to_size(edited.convert('RGB'), start_size)
+            os.makedirs(os.path.dirname(job['out_path']), exist_ok=True)
+            frame.save(job['out_path'])
+            job['record'](time.time() - started)
+            log(f'{what.capitalize()} {index + 1}/{total} — {job["label"]} ({time.time() - started:.1f}s)')
         except InterruptedError:
-            log(f'Stopped making end frames at {index + 1}/{total}.')
+            log(f'Stopped making {what} at {index + 1}/{total}.')
             return False
         except Exception as e:
             traceback.print_exc()
-            log(f'End frame failed for {name}: {e}')
+            log(f'Failed: {job["label"]}: {e}')
 
-    log(f'End frames done in {time.time() - stage_start:.0f}s.')
+    log(f'{what.capitalize()} done in {time.time() - stage_start:.0f}s.')
     return True
+
+
+def stage_end_frames(batch, names, prompt, seeds):
+    """Generates an end frame for each name from its start frame. Returns False if the user stopped it."""
+    def job(name):
+        out_path = batch.generated_end_path(name)
+        return dict(name=name, label=name, images=[batch.start_path(name)], prompt=prompt, seed=seeds[name],
+                    workflow=args.edit_workflow, out_path=out_path,
+                    record=lambda seconds: batch.record_end(name, out_path, 'generated', seed=seeds[name], prompt=prompt, seconds=seconds))
+    return run_edits(batch, [job(name) for name in names], 'end frames')
+
+
+def stage_control_frames(batch, pairs, prompt, template, seeds):
+    """Generates in-between k for each (name, k) from the start and end frames together.
+
+    Returns False if the user stopped it.
+    """
+    n = batch.control_frames
+
+    def job(name, k):
+        out_path = batch.control_path(name, k)
+        text = batch_store.control_prompt(template, prompt, k, n)
+        seed = seeds[(name, k)]
+        return dict(name=name, label=f'{name} · {k}/{n}', images=[batch.start_path(name), batch.end_path(name)],
+                    prompt=text, seed=seed, workflow=args.inbetween_workflow, out_path=out_path,
+                    record=lambda seconds: batch.record_control(name, k, out_path, seed=seed, prompt=text, seconds=seconds))
+    return run_edits(batch, [job(name, k) for name, k in pairs], 'control frames')
+
+
+def missing_end_warning(batch):
+    """Logs the items whose video will skip their control frames because they have no end frame."""
+    if batch.control_frames > 1:
+        missing = [name for name in batch.names if batch.end_path(name) is None]
+        if missing:
+            log(f'No end frame for {", ".join(missing)}: those videos are made in one part, without control frames.')
 
 
 @torch.no_grad()
@@ -406,22 +469,60 @@ def encode_text(prompt, n_prompt, cfg):
     )
 
 
+def frame_gap(pixels, image_np, index):
+    """Mean abs difference (0-255) between pixel frame `index` of a video and an image."""
+    t = pixels.shape[2]
+    frame = pixels[0, :, min(max(0, index), t - 1)].float().clamp(-1, 1)
+    frame = ((frame + 1) * 127.5).permute(1, 2, 0).cpu().numpy()
+    return float(np.abs(frame - image_np.astype(np.float32)).mean())
+
+
 def end_frame_gap(pixels, end_image_np, frames_from_end=5):
     """How far the model's own last frame is from the end frame: mean abs difference, 0-255.
 
     The final latent frame is the end frame itself (4 pixel frames), so the 5th frame from the end
     is the last one the model generated. Lower means a smoother arrival at the end frame.
     """
-    t = pixels.shape[2]
-    frame = pixels[0, :, max(0, t - frames_from_end)].float().clamp(-1, 1)
-    frame = ((frame + 1) * 127.5).permute(1, 2, 0).cpu().numpy()
-    return float(np.abs(frame - end_image_np.astype(np.float32)).mean())
+    return frame_gap(pixels, end_image_np, pixels.shape[2] - frames_from_end)
+
+
+def decode_history(latents, latent_window_size):
+    """Decodes saved latents back to pixels in window-sized overlapping chunks, like the sampling loop does."""
+    total = latents.shape[2]
+    pos = total - min(total, latent_window_size + 1)
+    pixels = vae_decode(latents[:, :, pos:], vae).cpu()
+    while pos > 0:
+        new = min(latent_window_size, pos)
+        context = min(latent_window_size, total - pos)
+        current = vae_decode(latents[:, :, pos - new:pos + context], vae).cpu()
+        pixels = soft_append_bcthw(current, pixels, context * 4 - 3)
+        pos -= new
+    return pixels
 
 
 @torch.no_grad()
-def generate_video(input_image, end_image, text_cond, output_path, seed, total_second_length, latent_window_size, steps, cfg, gs, rs, gpu_memory_preservation, use_teacache, mp4_fps, mp4_crf, resolution, blend_end_embeds=True, preview_dir=None, item_desc=''):
-    """Generates a single video into output_path. Returns (status, end_gap) with status 'ok', 'aborted' or 'error'.
+def generate_video(input_image, end_image, text_cond, output_path, **kwargs):
+    """One start frame, an optional end frame. See generate_video_keyframes."""
+    status, gaps = generate_video_keyframes([input_image, end_image], text_cond, output_path, **kwargs)
+    return status, max(gaps.values()) if gaps else None
 
+
+@torch.no_grad()
+def generate_video_keyframes(keyframe_images, text_cond, output_path, seed, total_second_length, latent_window_size, steps, cfg, gs, rs,
+                             gpu_memory_preservation, use_teacache, mp4_fps, mp4_crf, resolution, blend_end_embeds=True,
+                             preview_dir=None, item_desc='', resume_from=None, on_part_done=None):
+    """Generates one video through keyframes [start, control frames..., end] into output_path.
+
+    The end may be None (then there is a single part and nothing to aim for). The video is sampled in
+    ONE inverted pass, last part first. history_latents is carried across part boundaries, so every
+    part is conditioned on the real motion of the part after it, exactly like sections within a
+    normal FramePack video. Only the start anchor (clean_latents_pre) changes per part.
+
+    resume_from = (part, latents): continue below a finished part, from its saved latents.
+    on_part_done(part, latents, gap) is called after each part with the latents to resume from.
+
+    Returns (status, gaps): status 'ok', 'aborted' or 'error'; gaps maps keyframe index -> how far
+    the model's own frame next to that keyframe is from it (0-255, lower = smoother arrival).
     With preview_dir set, the growing video is also written there after every section for the UI.
     """
     llama_vec = text_cond['llama_vec']
@@ -436,13 +537,15 @@ def generate_video(input_image, end_image, text_cond, output_path, seed, total_s
             return f'{item_desc}  \n{body}'  # two trailing spaces = markdown hard break
         return item_desc or body
 
+    parts = len(keyframe_images) - 1
+    has_end = keyframe_images[-1] is not None
     target_pixel_frames = int(total_second_length * mp4_fps)
     frames_per_extension = latent_window_size * 4
-    total_latent_sections = math.ceil((target_pixel_frames - 1) / frames_per_extension)
-    total_latent_sections = int(max(total_latent_sections, 1))
+    total_latent_sections = int(max(math.ceil((target_pixel_frames - 1) / frames_per_extension), 1))
+    sections_per_part = batch_store.split_sections(max(total_latent_sections, parts), parts)
 
     status = 'ok'
-    end_gap = None
+    gaps = {}
     save_thread = None
     # The final file is written to fast local disk first, then moved to output_path (usually Drive).
     local_output = os.path.join(tempfile.gettempdir(), f'framepack_{os.getpid()}_{os.path.basename(output_path)}')
@@ -451,42 +554,37 @@ def generate_video(input_image, end_image, text_cond, output_path, seed, total_s
         if not high_vram:
             unload_complete_models(text_encoder, text_encoder_2, image_encoder, vae, transformer)
 
-        # Image processing
+        # Image processing: every keyframe is cropped to the start frame's bucket.
         stream.output_queue.push(('progress', (None, desc_with(), make_progress_bar_html(0, 'Image processing ...'))))
-        H, W, C = input_image.shape
+        H, W, C = keyframe_images[0].shape
         height, width = find_nearest_bucket(H, W, resolution=resolution)
-        input_image_np = resize_and_center_crop(input_image, target_width=width, target_height=height)
-        input_image_pt = torch.from_numpy(input_image_np).float() / 127.5 - 1
-        input_image_pt = input_image_pt.permute(2, 0, 1)[None, :, None]
+        keyframe_np = [None if image is None else resize_and_center_crop(image, target_width=width, target_height=height)
+                       for image in keyframe_images]
 
         # VAE encoding
         stream.output_queue.push(('progress', (None, desc_with(), make_progress_bar_html(0, 'VAE encoding ...'))))
         if not high_vram:
             load_model_as_complete(vae, target_device=gpu)
-        start_latent = vae_encode(input_image_pt, vae)
+        keyframe_latents = []
+        for image_np in keyframe_np:
+            if image_np is None:
+                keyframe_latents.append(None)
+                continue
+            image_pt = (torch.from_numpy(image_np).float() / 127.5 - 1).permute(2, 0, 1)[None, :, None]
+            keyframe_latents.append(vae_encode(image_pt, vae))
+        end_latent = keyframe_latents[-1]
 
-        # VAE encoding for end image if provided
-        end_latent = None
-        end_image_np = None
-        if end_image is not None:
-            stream.output_queue.push(('progress', (None, desc_with(), make_progress_bar_html(0, 'VAE encoding end image ...'))))
-            end_image_np = resize_and_center_crop(end_image, target_width=width, target_height=height)
-            end_image_pt = torch.from_numpy(end_image_np).float() / 127.5 - 1
-            end_image_pt = end_image_pt.permute(2, 0, 1)[None, :, None]
-            end_latent = vae_encode(end_image_pt, vae)
-
-        # CLIP Vision
+        # CLIP Vision. With blending on, the conditioning of each part slides from its end keyframe to its start keyframe.
         stream.output_queue.push(('progress', (None, desc_with(), make_progress_bar_html(0, 'CLIP Vision encoding ...'))))
         if not high_vram:
             load_model_as_complete(image_encoder, target_device=gpu)
-        image_encoder_output = hf_clip_vision_encode(input_image_np, feature_extractor, image_encoder)
-        start_image_embeds = image_encoder_output.last_hidden_state.to(transformer_dtype)
-        end_image_embeds = None
-        if end_image_np is not None and blend_end_embeds:
-            end_image_embeds = hf_clip_vision_encode(end_image_np, feature_extractor, image_encoder).last_hidden_state.to(transformer_dtype)
-
-        # Sampling Loop (Inverted/Backward Mode for End Frame Support)
-        stream.output_queue.push(('progress', (None, desc_with(), make_progress_bar_html(0, 'Start sampling ...'))))
+        keyframe_embeds = []
+        for index, image_np in enumerate(keyframe_np):
+            is_start_of_a_part = index < parts
+            if image_np is None or not (is_start_of_a_part or blend_end_embeds):
+                keyframe_embeds.append(None)
+            else:
+                keyframe_embeds.append(hf_clip_vision_encode(image_np, feature_extractor, image_encoder).last_hidden_state.to(transformer_dtype))
 
         if not high_vram:
             torch.cuda.empty_cache()
@@ -495,143 +593,183 @@ def generate_video(input_image, end_image, text_cond, output_path, seed, total_s
         rnd = torch.Generator("cpu").manual_seed(seed)
         num_frames = latent_window_size * 4 - 3
 
-        history_latents = torch.zeros(size=(1, 16, 1 + 2 + 16, height // 8, width // 8), dtype=torch.float32).cpu()
+        # The trailing 1 + 2 + 16 frames are the context buffer; its first frame is the end frame.
+        context_buffer = torch.zeros(size=(1, 16, 1 + 2 + 16, height // 8, width // 8), dtype=torch.float32).cpu()
         if end_latent is not None:
-            history_latents[:, :, 0, :, :] = end_latent[:, :, 0, :, :].to(history_latents)
+            context_buffer[:, :, 0, :, :] = end_latent[:, :, 0, :, :].to(context_buffer)
+        history_latents = context_buffer
         history_pixels = None
         total_generated_latent_frames = 0
-
-        latent_paddings = list(reversed(range(total_latent_sections)))
-        # Optional: heuristic from demo_gradio.py for smoother sequences
-        if total_latent_sections > 4:
-            latent_paddings = [3] + [2] * (total_latent_sections - 3) + [1, 0]
-
         is_first_iteration = True
-        for section_index, latent_padding in enumerate(latent_paddings):
-            is_last_section = latent_padding == 0
-            latent_padding_size = latent_padding * latent_window_size
+        first_part = parts - 1
 
-            if stream.input_queue.top() == 'end':
-                status = 'aborted'
-                break
-
-            print(f'latent_padding_size = {latent_padding_size}, is_last_section = {is_last_section}')
-
-            # Sections are generated end-first, so the image conditioning slides from the end frame
-            # (first section) to the start frame (last section).
-            if end_image_embeds is not None:
-                weight = section_index / (len(latent_paddings) - 1) if len(latent_paddings) > 1 else 1.0
-                image_encoder_last_hidden_state = torch.lerp(end_image_embeds, start_image_embeds, weight)
-            else:
-                image_encoder_last_hidden_state = start_image_embeds
-
-            indices = torch.arange(0, sum([1, latent_padding_size, latent_window_size, 1, 2, 16])).unsqueeze(0)
-            clean_latent_indices_pre, blank_indices, latent_indices, clean_latent_indices_post, clean_latent_2x_indices, clean_latent_4x_indices = indices.split([1, latent_padding_size, latent_window_size, 1, 2, 16], dim=1)
-            clean_latent_indices = torch.cat([clean_latent_indices_pre, clean_latent_indices_post], dim=1)
-
-            clean_latents_pre = start_latent.to(history_latents)
-            clean_latents_post, clean_latents_2x, clean_latents_4x = history_latents[:, :, :1 + 2 + 16, :, :].split([1, 2, 16], dim=2)
-            clean_latents = torch.cat([clean_latents_pre, clean_latents_post], dim=2)
-
+        if resume_from is not None:
+            resume_part, saved_latents = resume_from
+            stream.output_queue.push(('progress', (None, desc_with(), make_progress_bar_html(0, f'Resuming below part {resume_part + 1}/{parts} ...'))))
+            saved_latents = saved_latents.to(torch.float32).cpu()
+            history_latents = torch.cat([saved_latents, context_buffer], dim=2)
+            total_generated_latent_frames = int(saved_latents.shape[2])
+            if not high_vram:
+                load_model_as_complete(vae, target_device=gpu)
+            history_pixels = decode_history(saved_latents, latent_window_size)
             if not high_vram:
                 unload_complete_models()
-                move_model_to_device_with_memory_preservation(transformer, target_device=gpu, preserved_memory_gb=gpu_memory_preservation)
+            is_first_iteration = False  # the end frame is already in the saved latents
+            first_part = resume_part - 1
 
-            if use_teacache:
-                transformer.initialize_teacache(enable_teacache=True, num_steps=steps)
-            else:
-                transformer.initialize_teacache(enable_teacache=False)
+        sections_done = sum(sections_per_part[first_part + 1:])
+        pixels_at_last_keyframe = 0 if history_pixels is None else int(history_pixels.shape[2])
 
-            def callback(d):
-                preview = d['denoised']
-                preview = vae_decode_fake(preview)
-                preview = (preview * 255.0).detach().cpu().numpy().clip(0, 255).astype(np.uint8)
-                preview = einops.rearrange(preview, 'b c t h w -> (b h) (t w) c')
+        for part in range(first_part, -1, -1):
+            part_sections = sections_per_part[part]
+            latent_paddings = list(reversed(range(part_sections)))
+            # Heuristic from demo_gradio.py for smoother sequences
+            if part_sections > 4:
+                latent_paddings = [3] + [2] * (part_sections - 3) + [1, 0]
+            start_latent = keyframe_latents[part]
+            part_desc = f' · part {part + 1}/{parts}' if parts > 1 else ''
+
+            for section_index, latent_padding in enumerate(latent_paddings):
+                is_last_section = latent_padding == 0
+                latent_padding_size = latent_padding * latent_window_size
 
                 if stream.input_queue.top() == 'end':
-                    raise KeyboardInterrupt('Stop signal.')
+                    status = 'aborted'
+                    break
 
-                current_step = d['i'] + 1
-                percentage = int(100.0 * current_step / steps)
-                hint = f'Sampling {current_step}/{steps}'
-                px_count = int(max(0, total_generated_latent_frames * 4 - 3))
-                desc = desc_with(f'Generated: {px_count} frames (~{px_count/mp4_fps:.1f}s). Expanding...')
-                stream.output_queue.push(('progress', (preview, desc, make_progress_bar_html(percentage, hint))))
+                print(f'part {part + 1}/{parts}: latent_padding_size = {latent_padding_size}, is_last_section = {is_last_section}')
 
-            generated_latents = sample_hunyuan(
-                transformer=transformer, sampler='unipc', width=width, height=height,
-                frames=num_frames, real_guidance_scale=cfg, distilled_guidance_scale=gs,
-                guidance_rescale=rs, num_inference_steps=steps, generator=rnd, prompt_embeds=llama_vec,
-                prompt_embeds_mask=llama_attention_mask, prompt_poolers=clip_l_pooler,
-                negative_prompt_embeds=llama_vec_n, negative_prompt_embeds_mask=llama_attention_mask_n,
-                negative_prompt_poolers=clip_l_pooler_n, device=gpu, dtype=transformer.dtype,
-                image_embeddings=image_encoder_last_hidden_state, latent_indices=latent_indices,
-                clean_latents=clean_latents, clean_latent_indices=clean_latent_indices,
-                clean_latents_2x=clean_latents_2x, clean_latent_2x_indices=clean_latent_2x_indices,
-                clean_latents_4x=clean_latents_4x, clean_latent_4x_indices=clean_latent_4x_indices,
-                callback=callback,
-            )
-
-            if is_first_iteration and end_latent is not None:
-                generated_latents = torch.cat([generated_latents, end_latent.to(generated_latents)], dim=2)
-            is_first_iteration = False
-
-            if is_last_section:
-                generated_latents = torch.cat([start_latent.to(generated_latents), generated_latents], dim=2)
-
-            # Update history counts and latents
-            new_latent_frames = int(generated_latents.shape[2])
-            total_generated_latent_frames += new_latent_frames
-            history_latents = torch.cat([generated_latents.to(history_latents), history_latents], dim=2)
-
-            if not high_vram:
-                offload_model_from_device_for_memory_preservation(transformer, target_device=gpu, preserved_memory_gb=8)
-                load_model_as_complete(vae, target_device=gpu)
-
-            real_history_latents = history_latents[:, :, :total_generated_latent_frames, :, :]
-
-            if history_pixels is None:
-                history_pixels = vae_decode(real_history_latents, vae).cpu()
-            else:
-                # Optimized VAE decoding: only decode the newly generated section
-                section_latent_frames = (latent_window_size * 2 + 1) if is_last_section else (latent_window_size * 2)
-                overlapped_frames = latent_window_size * 4 - 3
-                current_pixels = vae_decode(real_history_latents[:, :, :section_latent_frames], vae).cpu()
-                history_pixels = soft_append_bcthw(current_pixels, history_pixels, overlapped_frames)
-
-            if not high_vram:
-                unload_complete_models()
-                torch.cuda.empty_cache()
-
-            current_px_count = int(max(0, total_generated_latent_frames * 4 - 3))
-            is_final_section = is_last_section or current_px_count >= target_pixel_frames
-
-            # Only the finished video is written to output_path; previews (if any) go to preview_dir.
-            if is_final_section or preview_dir is not None:
-                if is_final_section:
-                    save_path = local_output
+                # Sections are generated end-first, so the image conditioning slides from the part's
+                # end keyframe (first section) to its start keyframe (last section).
+                if keyframe_embeds[part + 1] is not None and blend_end_embeds:
+                    weight = section_index / (len(latent_paddings) - 1) if len(latent_paddings) > 1 else 1.0
+                    image_encoder_last_hidden_state = torch.lerp(keyframe_embeds[part + 1], keyframe_embeds[part], weight)
                 else:
-                    save_path = os.path.join(preview_dir, f'{os.path.splitext(os.path.basename(output_path))[0]}_{total_generated_latent_frames}.mp4')
+                    image_encoder_last_hidden_state = keyframe_embeds[part]
 
-                # Speedup: Save video asynchronously in a background thread
-                def async_save_video(px, path, fps, crf, stream_ptr, announce):
-                    save_bcthw_as_mp4(px, path, fps=fps, crf=crf)
-                    if announce:
-                        stream_ptr.output_queue.push(('file', path))
+                indices = torch.arange(0, sum([1, latent_padding_size, latent_window_size, 1, 2, 16])).unsqueeze(0)
+                clean_latent_indices_pre, blank_indices, latent_indices, clean_latent_indices_post, clean_latent_2x_indices, clean_latent_4x_indices = indices.split([1, latent_padding_size, latent_window_size, 1, 2, 16], dim=1)
+                clean_latent_indices = torch.cat([clean_latent_indices_pre, clean_latent_indices_post], dim=1)
 
-                if save_thread is not None:
-                    save_thread.join()
-                save_thread = threading.Thread(target=async_save_video, args=(history_pixels.clone(), save_path, mp4_fps, mp4_crf, stream, not is_final_section))
-                save_thread.start()
+                # The front of the history is the next keyframe followed by the motion after it.
+                clean_latents_pre = start_latent.to(history_latents)
+                clean_latents_post, clean_latents_2x, clean_latents_4x = history_latents[:, :, :1 + 2 + 16, :, :].split([1, 2, 16], dim=2)
+                clean_latents = torch.cat([clean_latents_pre, clean_latents_post], dim=2)
 
-            if not high_vram:
-                gc.collect()
-                torch.cuda.empty_cache()
+                if not high_vram:
+                    unload_complete_models()
+                    move_model_to_device_with_memory_preservation(transformer, target_device=gpu, preserved_memory_gb=gpu_memory_preservation)
 
-            if is_final_section:
-                if end_image_np is not None:
-                    end_gap = end_frame_gap(history_pixels, end_image_np)
+                if use_teacache:
+                    transformer.initialize_teacache(enable_teacache=True, num_steps=steps)
+                else:
+                    transformer.initialize_teacache(enable_teacache=False)
+
+                def callback(d):
+                    preview = d['denoised']
+                    preview = vae_decode_fake(preview)
+                    preview = (preview * 255.0).detach().cpu().numpy().clip(0, 255).astype(np.uint8)
+                    preview = einops.rearrange(preview, 'b c t h w -> (b h) (t w) c')
+
+                    if stream.input_queue.top() == 'end':
+                        raise KeyboardInterrupt('Stop signal.')
+
+                    current_step = d['i'] + 1
+                    overall = int(100.0 * (sections_done + current_step / steps) / total_latent_sections)
+                    hint = f'Sampling {current_step}/{steps}{part_desc} · {overall}% of video'
+                    px_count = int(max(0, total_generated_latent_frames * 4 - 3))
+                    desc = desc_with(f'Generated: {px_count} frames (~{px_count/mp4_fps:.1f}s). Expanding...')
+                    stream.output_queue.push(('progress', (preview, desc, make_progress_bar_html(int(100.0 * current_step / steps), hint))))
+
+                generated_latents = sample_hunyuan(
+                    transformer=transformer, sampler='unipc', width=width, height=height,
+                    frames=num_frames, real_guidance_scale=cfg, distilled_guidance_scale=gs,
+                    guidance_rescale=rs, num_inference_steps=steps, generator=rnd, prompt_embeds=llama_vec,
+                    prompt_embeds_mask=llama_attention_mask, prompt_poolers=clip_l_pooler,
+                    negative_prompt_embeds=llama_vec_n, negative_prompt_embeds_mask=llama_attention_mask_n,
+                    negative_prompt_poolers=clip_l_pooler_n, device=gpu, dtype=transformer.dtype,
+                    image_embeddings=image_encoder_last_hidden_state, latent_indices=latent_indices,
+                    clean_latents=clean_latents, clean_latent_indices=clean_latent_indices,
+                    clean_latents_2x=clean_latents_2x, clean_latent_2x_indices=clean_latent_2x_indices,
+                    clean_latents_4x=clean_latents_4x, clean_latent_4x_indices=clean_latent_4x_indices,
+                    callback=callback,
+                )
+                sections_done += 1
+
+                if is_first_iteration and end_latent is not None:
+                    generated_latents = torch.cat([generated_latents, end_latent.to(generated_latents)], dim=2)
+                is_first_iteration = False
+
+                if is_last_section:
+                    # The part's start keyframe goes in front; it becomes the next part's end anchor.
+                    generated_latents = torch.cat([start_latent.to(generated_latents), generated_latents], dim=2)
+
+                # Update history counts and latents
+                new_latent_frames = int(generated_latents.shape[2])
+                total_generated_latent_frames += new_latent_frames
+                history_latents = torch.cat([generated_latents.to(history_latents), history_latents], dim=2)
+
+                if not high_vram:
+                    offload_model_from_device_for_memory_preservation(transformer, target_device=gpu, preserved_memory_gb=8)
+                    load_model_as_complete(vae, target_device=gpu)
+
+                real_history_latents = history_latents[:, :, :total_generated_latent_frames, :, :]
+
+                if history_pixels is None:
+                    history_pixels = vae_decode(real_history_latents, vae).cpu()
+                else:
+                    # Optimized VAE decoding: only decode the newly generated section
+                    section_latent_frames = (latent_window_size * 2 + 1) if is_last_section else (latent_window_size * 2)
+                    overlapped_frames = latent_window_size * 4 - 3
+                    current_pixels = vae_decode(real_history_latents[:, :, :section_latent_frames], vae).cpu()
+                    history_pixels = soft_append_bcthw(current_pixels, history_pixels, overlapped_frames)
+
+                if not high_vram:
+                    unload_complete_models()
+                    torch.cuda.empty_cache()
+
+                is_final_section = is_last_section and part == 0
+
+                # Only the finished video is written to output_path; previews (if any) go to preview_dir.
+                if is_final_section or preview_dir is not None:
+                    if is_final_section:
+                        save_path = local_output
+                    else:
+                        save_path = os.path.join(preview_dir, f'{os.path.splitext(os.path.basename(output_path))[0]}_{total_generated_latent_frames}.mp4')
+
+                    # Speedup: Save video asynchronously in a background thread
+                    def async_save_video(px, path, fps, crf, stream_ptr, announce):
+                        save_bcthw_as_mp4(px, path, fps=fps, crf=crf)
+                        if announce:
+                            stream_ptr.output_queue.push(('file', path))
+
+                    if save_thread is not None:
+                        save_thread.join()
+                    save_thread = threading.Thread(target=async_save_video, args=(history_pixels.clone(), save_path, mp4_fps, mp4_crf, stream, not is_final_section))
+                    save_thread.start()
+
+                if not high_vram:
+                    gc.collect()
+                    torch.cuda.empty_cache()
+
+            if status == 'aborted':
                 break
+
+            # How well the model arrived at the keyframe this part leads into (its end).
+            gap = None
+            if part == parts - 1:
+                if has_end:
+                    gap = end_frame_gap(history_pixels, keyframe_np[-1])
+            else:
+                # That keyframe was at the very front when the previous part finished.
+                keyframe_index = int(history_pixels.shape[2]) - pixels_at_last_keyframe
+                gap = frame_gap(history_pixels, keyframe_np[part + 1], keyframe_index - 4)
+            if gap is not None:
+                gaps[part + 1] = gap
+            pixels_at_last_keyframe = int(history_pixels.shape[2])
+
+            if on_part_done is not None and part > 0:
+                on_part_done(part, history_latents[:, :, :total_generated_latent_frames].to(torch.float16).clone(), gap)
 
     except KeyboardInterrupt:
         # Raised from the sampler callback when the user hits "End Generation".
@@ -656,7 +794,7 @@ def generate_video(input_image, end_image, text_cond, output_path, seed, total_s
     elif os.path.exists(local_output):
         os.remove(local_output)
 
-    return status, end_gap
+    return status, gaps
 
 
 VIDEO_SETTING_NAMES = ['prompt', 'n_prompt', 'seed', 'total_second_length', 'latent_window_size', 'steps', 'cfg', 'gs', 'rs',
@@ -689,52 +827,91 @@ def stage_videos(batch, edit_prompt, vs):
     preview_dir = tempfile.mkdtemp(prefix='framepack_preview_') if len(batch.names) == 1 else None
     total = len(names)
     log(f'Making {total} video(s) with {vs["video_model"]}.')
+    missing_end_warning(batch)
 
-    for index, name in enumerate(names):
-        if stop_requested():
-            log(f'Stopped before video {index + 1}/{total}.')
-            break
+    try:
+        for index, name in enumerate(names):
+            if stop_requested():
+                log(f'Stopped before video {index + 1}/{total}.')
+                break
+            started = time.time()
+            status, end_gap = make_item_video(batch, name, text_cond, vs, preview_dir, f'**Video {index + 1}/{total}**')
+            seconds = time.time() - started
 
+            if status == 'aborted':
+                batch.record_video(name, 'pending')
+                log(f'Stopped at {index + 1}/{total} ({name}).')
+                break
+            batch.record_video(name, 'done' if status == 'ok' else 'error', seconds=seconds, end_gap=end_gap)
+            if status == 'ok':
+                gap = f', end-frame gap {end_gap:.1f}' if end_gap is not None else ''
+                log(f'Finished {index + 1}/{total} — {name}.mp4 in {seconds:.0f}s{gap}')
+            else:
+                log(f'Failed {index + 1}/{total} — {name} (see console)')
+    finally:
+        if preview_dir is not None:
+            shutil.rmtree(preview_dir, ignore_errors=True)
+
+
+def video_kwargs(vs):
+    return dict(seed=vs['seed'], total_second_length=vs['total_second_length'], latent_window_size=vs['latent_window_size'],
+                steps=vs['steps'], cfg=vs['cfg'], gs=vs['gs'], rs=vs['rs'], gpu_memory_preservation=vs['gpu_memory_preservation'],
+                use_teacache=vs['use_teacache'], mp4_fps=vs['mp4_fps'], mp4_crf=vs['mp4_crf'], resolution=vs['resolution'],
+                blend_end_embeds=vs['blend_end_embeds'])
+
+
+def make_item_video(batch, name, text_cond, vs, preview_dir, desc):
+    """Makes one item's video. Returns (status, end_gap) like generate_video.
+
+    With control frames the whole video is still sampled in one pass (see generate_video_keyframes).
+    A checkpoint is saved after each part, so a stopped or failed item, or one whose early control
+    frame was re-rolled, resumes below the last part that is still valid.
+    """
+    keyframes = batch.keyframe_paths(name)
+    try:
+        images = [None if path is None else load_image_as_numpy(path) for path in keyframes]
+    except Exception as e:
+        log(f'Skipped {name}: a frame could not be read ({e})')
+        return 'error', None
+
+    parts = len(keyframes) - 1
+    if parts == 1 or any(image is None for image in images):
+        # One part: no control frames, or some are missing (e.g. there is no end frame).
+        if parts > 1 and images[-1] is not None:
+            log(f'{name} is missing some control frames, so its video is made without them.')
+        label = f'{name} → end frame' if images[-1] is not None else f'{name} (no end frame)'
+        return generate_video(images[0], images[-1], text_cond, batch.video_path(name),
+                              preview_dir=preview_dir, item_desc=f'{desc} — {label}', **video_kwargs(vs))
+
+    resume_from = None
+    resume_part = batch.resume_part(name)
+    if resume_part < parts:
         try:
-            image = load_image_as_numpy(batch.start_path(name))
+            resume_from = (resume_part, torch.load(batch.part_checkpoint_path(name, resume_part), map_location='cpu'))
+            log(f'{name}: parts {resume_part + 1}-{parts} are still valid; resuming below them.')
         except Exception as e:
-            log(f'Skipped {name}: start frame could not be read ({e})')
-            batch.record_video(name, 'error')
-            continue
+            log(f'{name}: could not read its checkpoint ({e}); starting over.')
 
-        end_image = None
-        end_path = batch.end_path(name)
-        if end_path is not None:
-            try:
-                end_image = load_image_as_numpy(end_path)
-            except Exception as e:
-                log(f'End frame for {name} could not be read — generating without it ({e})')
+    def on_part_done(part, latents, gap):
+        path = batch.part_checkpoint_path(name, part)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        local_path = os.path.join(tempfile.gettempdir(), f'framepack_{os.getpid()}_{name}_{os.path.basename(path)}')
+        torch.save(latents, local_path)
+        shutil.move(local_path, path)
+        batch.record_segment(name, part, 'done', end_gap=gap)
 
-        pair_label = f'{name} → end frame' if end_image is not None else f'{name} (no end frame)'
-        started = time.time()
-        status, end_gap = generate_video(
-            image, end_image, text_cond, batch.video_path(name),
-            seed=vs['seed'], total_second_length=vs['total_second_length'], latent_window_size=vs['latent_window_size'],
-            steps=vs['steps'], cfg=vs['cfg'], gs=vs['gs'], rs=vs['rs'], gpu_memory_preservation=vs['gpu_memory_preservation'],
-            use_teacache=vs['use_teacache'], mp4_fps=vs['mp4_fps'], mp4_crf=vs['mp4_crf'], resolution=vs['resolution'],
-            blend_end_embeds=vs['blend_end_embeds'], preview_dir=preview_dir,
-            item_desc=f'**Video {index + 1}/{total}** — {pair_label}',
-        )
-        seconds = time.time() - started
-
-        if status == 'aborted':
-            batch.record_video(name, 'pending')
-            log(f'Stopped at {index + 1}/{total} ({name}).')
-            break
-        batch.record_video(name, 'done' if status == 'ok' else 'error', seconds=seconds, end_gap=end_gap)
-        if status == 'ok':
-            gap = f', end-frame gap {end_gap:.1f}' if end_gap is not None else ''
-            log(f'Finished {index + 1}/{total} — {name}.mp4 in {seconds:.0f}s{gap}')
-        else:
-            log(f'Failed {index + 1}/{total} — {name} (see console)')
-
-    if preview_dir is not None:
-        shutil.rmtree(preview_dir, ignore_errors=True)
+    status, gaps = generate_video_keyframes(images, text_cond, batch.video_path(name), preview_dir=preview_dir,
+                                            item_desc=f'{desc} — {name} through {parts - 1} control frame(s)',
+                                            resume_from=resume_from, on_part_done=on_part_done, **video_kwargs(vs))
+    if status != 'ok':
+        return status, None
+    # Gaps of parts finished in an earlier run come from the manifest.
+    all_gaps = [segment.get('end_gap') for segment in batch.item(name)['segments']] + list(gaps.values())
+    all_gaps = [gap for gap in all_gaps if gap is not None]
+    if gaps:
+        log(f'{name}: gap at each control frame: ' + ', '.join(f'{k}/{parts} {gap:.1f}' for k, gap in sorted(gaps.items())))
+    # The worst keyframe says how well the video hit its control frames.
+    return 'ok', max(all_gaps) if all_gaps else None
 
 
 def save_upload(image_np, folder, filename):
@@ -743,7 +920,7 @@ def save_upload(image_np, folder, filename):
     return path
 
 
-def build_batch(start_files, input_image, end_files, end_image, generate_end, scratch):
+def build_batch(start_files, input_image, end_files, end_image, generate_end, scratch, control_frames=1):
     start_paths = batch_store.expand_image_inputs(start_files, scratch)
     if not start_paths:
         if input_image is None:
@@ -760,31 +937,54 @@ def build_batch(start_files, input_image, end_files, end_image, generate_end, sc
         else:
             log('The single End Image is ignored: start images without an uploaded end frame get a generated one.')
 
-    return batch_store.create_batch(outputs_folder, start_paths, end_paths, fallback_end_path=fallback)
+    return batch_store.create_batch(outputs_folder, start_paths, end_paths, fallback_end_path=fallback, control_frames=control_frames)
 
 
-def job_run(start_files, input_image, end_files, end_image, edit_prompt, generate_end, pause_review, end_seed, vs):
+def clamp_control_frames(control_frames, vs):
+    """Every part of a controlled video needs at least one FramePack section (latent_window_size * 4 frames)."""
+    wanted = max(1, int(control_frames or 1))
+    frames = int(float(vs['total_second_length']) * vs['mp4_fps'])
+    allowed = max(1, math.ceil((frames - 1) / (vs['latent_window_size'] * 4)))
+    if wanted > allowed:
+        log(f'A {vs["total_second_length"]}s video has room for {allowed} control frame(s), not {wanted}; using {allowed}.')
+    return min(wanted, allowed)
+
+
+def job_run(start_files, input_image, end_files, end_image, edit_prompt, generate_end, pause_review, end_seed,
+            control_frames, control_template, vs):
     scratch = tempfile.mkdtemp(prefix='pipeline_inputs_')
     try:
-        batch = build_batch(start_files, input_image, end_files, end_image, generate_end, scratch)
-        batch.update(edit_prompt=edit_prompt)
+        control_frames = clamp_control_frames(control_frames, vs)
+        batch = build_batch(start_files, input_image, end_files, end_image, generate_end, scratch, control_frames)
+        batch.update(edit_prompt=edit_prompt, control_template=control_template)
         stream.output_queue.push(('batch', batch.root))
         uploaded = len(batch.names) - len(batch.pending_end_frames())
-        log(f'Batch {batch.batch_id}: {len(batch.names)} start image(s), {uploaded} with an uploaded end frame.')
+        controls = f', {control_frames} control frames each' if control_frames > 1 else ''
+        log(f'Batch {batch.batch_id}: {len(batch.names)} start image(s){controls}, {uploaded} with an uploaded end frame.')
 
+        made_frames = False
         pending = batch.pending_end_frames()
         if generate_end and pending:
             if not (edit_prompt or '').strip():
                 log('"Generate end frames" is on but the end-frame prompt is empty. Add a prompt, or turn it off to make videos without end frames.')
                 return
-            finished = stage_end_frames(batch, pending, edit_prompt, {name: int(end_seed or 0) for name in pending})
-            if not finished:
+            made_frames = True
+            if not stage_end_frames(batch, pending, edit_prompt, {name: int(end_seed or 0) for name in pending}):
                 push_review(batch)  # show whatever was made before the stop
                 return
-            if pause_review:
+
+        pending_controls = batch.pending_controls()
+        if pending_controls:
+            made_frames = True
+            seeds = {pair: int(end_seed or 0) for pair in pending_controls}
+            if not stage_control_frames(batch, pending_controls, edit_prompt, control_template, seeds):
                 push_review(batch)
-                log('Check the end frames. Re-roll any you don\'t like, then press "Approve → make videos".')
                 return
+
+        if made_frames and pause_review:
+            push_review(batch)
+            log('Check the frames. Re-roll any you don\'t like, then press "Approve → make videos".')
+            return
 
         stage_videos(batch, edit_prompt, vs)
     except Exception as e:
@@ -795,31 +995,80 @@ def job_run(start_files, input_image, end_files, end_image, edit_prompt, generat
         stream.output_queue.push(('end', None))
 
 
-def job_reroll(batch_root, names, edit_prompt, end_seed):
+def parse_reroll_choices(batch, values):
+    """Splits re-roll box values ('name', 'name|end', 'name|k') into end-frame names and (name, k) pairs."""
+    ends, controls = [], []
+    for value in values or []:
+        name, _, which = value.partition('|')
+        if name not in batch.manifest['items']:
+            continue
+        if which in ('', 'end'):
+            ends.append(name)
+        elif which.isdigit() and 1 <= int(which) < batch.control_frames:
+            controls.append((name, int(which)))
+    return ends, controls
+
+
+def job_reroll(batch_root, values, edit_prompt, end_seed, control_template):
     try:
         batch = Batch(batch_root)
-        if not names:
-            log('Tick the items to re-roll first.')
+        ends, ticked_controls = parse_reroll_choices(batch, values)
+        if not ends and not ticked_controls:
+            log('Tick the frames to re-roll first.')
             return
-        # Re-rolls use the current prompt box, so the prompt can be tweaked between tries.
+        # Re-rolls use the current prompt boxes, so the prompts can be tweaked between tries.
         prompt = (edit_prompt or '').strip() or batch.manifest.get('edit_prompt') or ''
-        seeds = {}
-        for name in names:
-            previous = batch.item(name).get('end_seed')
-            seeds[name] = int(end_seed or 0) if previous is None else previous + 1
-        stage_end_frames(batch, names, prompt, seeds)
-        push_review(batch)
+        template = (control_template or '').strip() or batch.manifest.get('control_template') or ''
+        if template:
+            batch.update(control_template=template)
+        base_seed = int(end_seed or 0)
+
+        if ends:
+            seeds = {}
+            for name in ends:
+                previous = batch.item(name).get('end_seed')
+                seeds[name] = base_seed if previous is None else previous + 1
+            if not stage_end_frames(batch, ends, prompt, seeds):
+                return
+
+        # Ticked in-betweens get a new seed. In-betweens made stale by a new end frame keep theirs.
+        no_end = sorted({name for name, _ in ticked_controls if batch.end_path(name) is None})
+        if no_end:
+            log(f'No end frame yet for {", ".join(no_end)}: its in-betweens need one, so they are skipped.')
+        ticked_controls = [(name, k) for name, k in ticked_controls if name not in no_end]
+        pairs = list(dict.fromkeys(ticked_controls + batch.pending_controls(ends)))
+        if pairs:
+            seeds = {}
+            for name, k in pairs:
+                previous = batch.control_entry(name, k).get('seed')
+                if previous is None:
+                    seeds[(name, k)] = base_seed
+                else:
+                    seeds[(name, k)] = previous + 1 if (name, k) in ticked_controls else previous
+            stage_control_frames(batch, pairs, prompt, template, seeds)
     except Exception as e:
         traceback.print_exc()
         log(f'Error: {e}')
     finally:
+        if batch_root:
+            try:
+                push_review(Batch(batch_root))
+            except Exception:
+                traceback.print_exc()
         stream.output_queue.push(('end', None))
 
 
 def job_videos(batch_root, edit_prompt, vs):
     try:
         batch = Batch(batch_root)
-        stage_videos(batch, batch.manifest.get('edit_prompt') or edit_prompt, vs)
+        prompt = batch.manifest.get('edit_prompt') or edit_prompt
+        # In-betweens left missing (e.g. a stopped re-roll) are made before the videos that need them.
+        pending_controls = batch.pending_controls()
+        if pending_controls:
+            seeds = {(name, k): batch.control_entry(name, k).get('seed') or 0 for name, k in pending_controls}
+            if not stage_control_frames(batch, pending_controls, prompt, batch.manifest.get('control_template'), seeds):
+                return
+        stage_videos(batch, prompt, vs)
     except Exception as e:
         traceback.print_exc()
         log(f'Error: {e}')
@@ -855,9 +1104,9 @@ def stream_job(job, *job_args):
             elif signal == 'batch':
                 yield {batch_state: data}
             elif signal == 'review':
-                root, gallery, names = data
-                yield {batch_state: root, review_group: gr.update(visible=True), review_gallery: gallery,
-                       reroll_choice: gr.update(choices=names, value=[])}
+                root, gallery, choices, columns = data
+                yield {batch_state: root, review_group: gr.update(visible=True), review_gallery: gr.update(value=gallery, columns=columns),
+                       reroll_choice: gr.update(choices=choices, value=[])}
             elif signal == 'end':
                 break
     except Exception as e:
@@ -869,17 +1118,19 @@ def stream_job(job, *job_args):
                resume_choice: gr.update(choices=batch_store.list_resumable(outputs_folder))}
 
 
-def on_run(start_files, input_image, end_files, end_image, edit_prompt, generate_end, pause_review, end_seed, *video_values):
+def on_run(start_files, input_image, end_files, end_image, edit_prompt, generate_end, pause_review, end_seed,
+           control_frames, control_template, *video_values):
     vs = dict(zip(VIDEO_SETTING_NAMES, video_values))
     yield {review_group: gr.update(visible=False)}
-    yield from stream_job(job_run, start_files, input_image, end_files, end_image, edit_prompt, generate_end, pause_review, end_seed, vs)
+    yield from stream_job(job_run, start_files, input_image, end_files, end_image, edit_prompt, generate_end, pause_review, end_seed,
+                          control_frames, control_template, vs)
 
 
-def on_reroll(batch_root, names, edit_prompt, end_seed):
+def on_reroll(batch_root, values, edit_prompt, end_seed, control_template):
     if not batch_root:
         yield {batch_log: '- Nothing to re-roll yet: run a batch or load one first.'}
         return
-    yield from stream_job(job_reroll, batch_root, names, edit_prompt, end_seed)
+    yield from stream_job(job_reroll, batch_root, values, edit_prompt, end_seed, control_template)
 
 
 def on_approve(batch_root, edit_prompt, *video_values):
@@ -894,9 +1145,10 @@ def on_load_batch(batch_root):
     if not batch_root:
         return {batch_log: '- Pick a batch to load.'}
     batch = Batch(batch_root)
-    root, gallery, names = review_payload(batch)
-    return {batch_state: root, review_group: gr.update(visible=True), review_gallery: gallery,
-            reroll_choice: gr.update(choices=names, value=[]), edit_prompt_box: batch.manifest.get('edit_prompt') or '',
+    root, gallery, choices, columns = review_payload(batch)
+    return {batch_state: root, review_group: gr.update(visible=True), review_gallery: gr.update(value=gallery, columns=columns),
+            reroll_choice: gr.update(choices=choices, value=[]), edit_prompt_box: batch.manifest.get('edit_prompt') or '',
+            control_template_box: batch.manifest.get('control_template') or batch_store.DEFAULT_CONTROL_TEMPLATE,
             batch_log: f'- Loaded {batch.batch_id}: {batch.summary()}. Press "Approve → make videos" to finish it.'}
 
 
@@ -918,6 +1170,8 @@ with block:
         with gr.Column():
             start_files = gr.File(label="Start Images (several images or a ZIP)", file_count="multiple", file_types=["image", ".zip"], type="filepath")
             edit_prompt_box = gr.Textbox(label="End-frame prompt", lines=2, placeholder="What the last frame should look like, e.g. 'Same scene and person, now standing up at the window, smiling'")
+            control_frames = gr.Slider(label="Control frames", minimum=1, maximum=8, value=1, step=1,
+                                       info='1 = end frame only. 3 = frames at 1/3, 2/3 and the end; the video is made in 3 parts that each hit one.')
             prompt = gr.Textbox(label="Motion prompt", value='', placeholder="Leave empty to reuse the end-frame prompt")
             example_quick_prompts = gr.Dataset(samples=quick_prompts, label='Quick List', components=[prompt])
             example_quick_prompts.click(lambda x: x[0], inputs=[example_quick_prompts], outputs=prompt)
@@ -947,6 +1201,9 @@ with block:
                 video_model = gr.Dropdown(label="Video model", choices=list(VIDEO_MODELS), value=DEFAULT_VIDEO_MODEL)
                 blend_end_embeds = gr.Checkbox(label='Blend end-frame image embedding', value=True, info='Image conditioning slides from the end frame to the start frame across sections.')
                 end_seed = gr.Number(label="End-frame Seed", value=42, precision=0, info='Same seed for every image keeps the look consistent. Re-rolls add 1.')
+                control_template_box = gr.Textbox(label="In-between prompt", value=batch_store.DEFAULT_CONTROL_TEMPLATE, lines=4,
+                                                  info='Used for control frames before the end. Picture 1 is the start frame, Picture 2 the end frame. '
+                                                       '{prompt} = end-frame prompt, {position} = e.g. "one third of the way", {percent} = e.g. 33, {k}/{n} = which frame.')
                 use_teacache = gr.Checkbox(label='Use TeaCache', value=True)
                 n_prompt = gr.Textbox(label="Negative Prompt", value="", visible=False)
                 seed = gr.Number(label="Seed", value=31344344537, precision=0)
@@ -968,9 +1225,9 @@ with block:
 
         with gr.Column():
             with gr.Group(visible=False) as review_group:
-                gr.Markdown('### Review end frames (start | end)')
-                review_gallery = gr.Gallery(label="End frames", columns=2, height=420, object_fit="contain")
-                reroll_choice = gr.CheckboxGroup(label="Re-roll these (uses the current end-frame prompt)", choices=[])
+                gr.Markdown('### Review frames (start | control frames | end)')
+                review_gallery = gr.Gallery(label="Frames", columns=2, height=420, object_fit="contain")
+                reroll_choice = gr.CheckboxGroup(label="Re-roll these (uses the current prompts). A new end frame also redoes its in-betweens.", choices=[])
                 with gr.Row():
                     reroll_button = gr.Button(value="Re-roll selected")
                     approve_button = gr.Button(value="Approve → make videos", variant="primary")
@@ -985,10 +1242,12 @@ with block:
                     use_teacache, mp4_fps, mp4_crf, resolution, lora_files, lora_links, lora_multiplier, video_model, blend_end_embeds]
     assert len(video_inputs) == len(VIDEO_SETTING_NAMES)
     all_outputs = [result_video, preview_image, progress_desc, progress_bar, batch_log, start_button, end_button,
-                   review_group, review_gallery, reroll_choice, reroll_button, approve_button, batch_state, resume_choice, edit_prompt_box]
+                   review_group, review_gallery, reroll_choice, reroll_button, approve_button, batch_state, resume_choice, edit_prompt_box,
+                   control_template_box]
 
-    start_button.click(fn=on_run, inputs=[start_files, input_image, end_files, end_image, edit_prompt_box, generate_end, pause_review, end_seed] + video_inputs, outputs=all_outputs)
-    reroll_button.click(fn=on_reroll, inputs=[batch_state, reroll_choice, edit_prompt_box, end_seed], outputs=all_outputs)
+    start_button.click(fn=on_run, inputs=[start_files, input_image, end_files, end_image, edit_prompt_box, generate_end, pause_review, end_seed,
+                                          control_frames, control_template_box] + video_inputs, outputs=all_outputs)
+    reroll_button.click(fn=on_reroll, inputs=[batch_state, reroll_choice, edit_prompt_box, end_seed, control_template_box], outputs=all_outputs)
     approve_button.click(fn=on_approve, inputs=[batch_state, edit_prompt_box] + video_inputs, outputs=all_outputs)
     load_button.click(fn=on_load_batch, inputs=[resume_choice], outputs=all_outputs)
     refresh_button.click(fn=on_refresh_batches, outputs=[resume_choice])
